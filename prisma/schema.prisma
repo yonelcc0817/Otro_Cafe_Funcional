@@ -77,9 +77,11 @@ model Pedido {
   consumos  PedidoConsumo[]
 }
 
-// Consumo real de existencias de un pedido, desglosado por producto base.
-// Permite devolver exactamente lo descontado al editar o eliminar el pedido,
-// aunque las dependencias del catálogo hayan cambiado después (RF-34 a RF-37).
+// Libro de existencias del pedido, desglosado por producto base. Contiene
+// solo las unidades descontadas que siguen asociadas al pedido y, por tanto,
+// son retornables. Al liberar unidades en una edición se descuentan de aquí
+// aunque no se devuelvan al stock, para que una eliminación posterior no las
+// reponga (spec 005).
 model PedidoConsumo {
   pedidoId   Int
   productoId Int

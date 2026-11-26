@@ -169,12 +169,14 @@ test("editar el pedido conserva un item hecho y otro pendiente", async (t) => {
     { productoId: cafe.id, cantidad: 1 },
   ]);
   assert.equal(primero.res.status, 201);
-  await marcarHecho(primero.body.data.id, 0);
+  const hecho = await marcarHecho(primero.body.data.id, 0);
+  const lineId = hecho.body.data.productos[0].lineId;
 
-  // Lo mismo que envía la pantalla de edición: los dos ítems con su estado.
+  // La pantalla envía la línea existente con su identificador y la nueva
+  // unidad como línea aparte. La existente no se revalida.
   const editado = await editarPedido(primero.body.data.id, [
-    { productoId: cafe.id, cantidad: 1, done: true, delivered: false },
-    { productoId: cafe.id, cantidad: 1, done: false, delivered: false },
+    { lineId, productoId: cafe.id, cantidad: 1 },
+    { productoId: cafe.id, cantidad: 1 },
   ]);
   assert.equal(editado.res.status, 200);
 
@@ -195,12 +197,13 @@ test("editar el pedido suma en el item pendiente sin tocar el hecho", async (t) 
     { productoId: cafe.id, cantidad: 1 },
   ]);
   assert.equal(primero.res.status, 201);
-  await marcarHecho(primero.body.data.id, 0);
+  const hecho = await marcarHecho(primero.body.data.id, 0);
+  const lineId = hecho.body.data.productos[0].lineId;
 
-  // La pantalla ya sumó la unidad nueva al ítem pendiente que creó.
+  // La línea hecha no se toca; la unidad nueva entra como pendiente.
   const editado = await editarPedido(primero.body.data.id, [
-    { productoId: cafe.id, cantidad: 1, done: true, delivered: false },
-    { productoId: cafe.id, cantidad: 2, done: false, delivered: false },
+    { lineId, productoId: cafe.id, cantidad: 1 },
+    { productoId: cafe.id, cantidad: 2 },
   ]);
   assert.equal(editado.res.status, 200);
 

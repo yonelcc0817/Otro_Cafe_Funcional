@@ -347,6 +347,7 @@ test("editar el pedido devuelve a cada base lo que consumio", async (t) => {
   creados.pedidos.push(body.data.id);
   assert.equal(await stockDe(flan.id), 7);
   assert.equal(await stockDe(helado.id), 7);
+  const lineId = body.data.productos[0].lineId;
 
   const edicion = await fetch(
     `${servidor.baseUrl}/api/pedidos/${body.data.id}`,
@@ -354,7 +355,14 @@ test("editar el pedido devuelve a cada base lo que consumio", async (t) => {
       method: "PATCH",
       headers: conAdmin(),
       body: JSON.stringify({
-        productos: [{ productoId: dependiente.id, cantidad: 1 }],
+        productos: [
+          {
+            lineId,
+            productoId: dependiente.id,
+            cantidad: 1,
+            devolverStock: true,
+          },
+        ],
       }),
     },
   );

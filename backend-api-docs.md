@@ -240,11 +240,16 @@ Esta documentación describe los endpoints de la API del backend para la aplicac
     - `mesaId`: number
     - `estado`: string ("abierto" | "cerrado")
     - `productos`: array de objects
+      - `lineId`: string (identificador estable de la línea, necesario para
+        editarla)
       - `productoId`: number
       - `nombre`: string
       - `precio`: number
       - `cantidad`: number
       - `subtotal`: number
+      - `imagen`: string | null
+      - `done`: boolean
+      - `delivered`: boolean
     - `total`: number
     - `tipo_pago`: string | null ("efectivo" | "transferencia" | "mixto")
     - `createdAt`: string (ISO date)
@@ -306,35 +311,70 @@ Esta documentación describe los endpoints de la API del backend para la aplicac
   - `data`: object (pedido actualizado)
 
 ### PATCH /api/pedidos/:id
-- **Descripción**: Modifica pedido. Devuelve al stock exactamente lo que el
-  pedido tenía descontado y vuelve a consumir según el catálogo actual: los
-  aumentos que excedan lo disponible se recortan y las reducciones devuelven
-  unidades al stock. Con dependencias, lo devuelto y lo consumido se aplica a
-  los productos base.
-  - Los ítems de un mismo producto con distinto estado (`done`/`delivered`) se
-    guardan por separado: una unidad hecha y otra pendiente siguen siendo dos
-    ítems. Los que comparten producto y estado se suman en uno.
-  - El recorte por falta de stock se aplica primero a los ítems pendientes; los
-    ya preparados solo se reducen si aun falta por recortar.
+
+- **Descripción**: Modifica un pedido abierto mediante **instrucciones sobre
+  líneas concretas**, no reemplazando la lista completa.
+  - Una línea aceptada es una reserva: nunca se revalida contra el stock ni se
+    elimina por omisión. La disponibilidad se comprueba solo para unidades
+    nuevas o aumentos.
+  - Una línea existente que no aparezca en `productos` **no se modifica**.
+  - Reducir o retirar una línea exige `devolverStock` (booleano). Si es `true`,
+    las unidades descontadas vuelven al stock; si es `false`, no vuelven y
+    quedan consumidas definitivamente (tampoco se reponen al eliminar el
+    pedido).
+  - Aumentar una línea en estado Hecho o Entregado crea una línea nueva en
+    estado Pendiente.
+  - Las líneas existentes conservan nombre, precio e importe. Las unidades
+    nuevas usan el precio vigente; si cambió, se guardan en una línea aparte.
+  - Si el pedido ya tiene líneas y ninguna instrucción trae `lineId`, la
+    petición responde `409`: es un cliente desactualizado.
   (admin para pedidos de fechas pasadas; cualquier usuario autenticado para los
   del día en curso)
 - **Entrada**:
   - Params: `id`: number (obligatorio)
-  - Body JSON (campos opcionales):
-    - `productos`: array (como en POST)
+  - Body JSON (todos los campos son opcionales):
+    - `productos`: array de instrucciones
+      - `lineId`: string (obligatorio si la instrucción modifica o retira una
+        línea existente; ausente para una línea nueva)
+      - `productoId`: number (obligatorio)
+      - `cantidad`: number (obligatorio, entero ≥ 0; `0` retira la línea)
+      - `devolverStock`: boolean (obligatorio cuando `cantidad` queda por debajo
+        de la actual, incluido `0`)
     - `mesaId`: number
     - `estado`: string
   - Header `Authorization: Bearer <token>`
 - **Salida**: JSON
   - `message`: string
-  - `data`: object (pedido actualizado)
-  - `ajustes`: array con los recortes aplicados (misma estructura que en POST)
+  - `data`: object (pedido actualizado; cada línea incluye `lineId`, sin
+    `consumo`, que es interno)
+  - `ajustes`: array de recortes de las unidades nuevas (misma estructura que en
+    POST)
+    - `productoId`, `nombre`, `solicitado`, `registrado`, `disponible`,
+      `restante`
+  - `devoluciones`: array de líneas liberadas con devolución
+    - `lineId`: string
+    - `productoId`: number
+    - `nombre`: string
+    - `cantidad`: number (unidades liberadas)
+    - `estado`: string ("pendiente" | "hecho" | "entregado")
+    - `devuelto`: number (unidades realmente devueltas al stock)
+  - `consumidosDefinitivos`: array de líneas liberadas sin devolución, con la
+    misma estructura que `devoluciones` (`devuelto: 0`)
+- **Errores**:
+  - `400` si faltan decisiones de devolución, si una cantidad no es válida o si
+    la edición dejaría el pedido sin líneas.
+  - `409` si alguna `lineId` no pertenece al pedido (el pedido cambió: recargar)
+    o si el cliente no envía identificadores.
+  - `403` si un usuario que no es admin intenta editar un pedido de otra fecha.
+  - `404` si el pedido no existe.
 
 ### DELETE /api/pedidos/:id
-- **Descripción**: Elimina pedido y devuelve al stock exactamente las cantidades
-  que tenía descontadas, incluidos los productos base de los productos
-  dependientes vendidos. Los pedidos anteriores a las dependencias se reponen
-  con el criterio anterior (solo productos con límite).
+
+- **Descripción**: Elimina pedido y devuelve al stock las unidades que sigan
+  descontadas y sean retornables, incluidos los productos base de los productos
+  dependientes vendidos. Las unidades liberadas con `devolverStock: false` no se
+  reponen. Los pedidos anteriores a las dependencias se reponen con el criterio
+  anterior (solo productos con límite).
 - **Entrada**:
   - Params: `id`: number (obligatorio)
   - Header `Authorization: Bearer <token>` (admin)

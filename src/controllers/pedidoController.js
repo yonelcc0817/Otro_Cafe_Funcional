@@ -1,5 +1,7 @@
+import { randomUUID } from "crypto";
 import prisma from "../config/database.js";
 import { handlePrismaError } from "../utils/handlePrismaError.js";
+import { serializarPedido } from "../utils/pedidoView.js";
 import {
   emitCatalogChanged,
   emitMesaChanged,
@@ -10,11 +12,22 @@ import {
   bloquearProductos,
   cargarDependencias,
   consumirPedido,
-  reconciliarConsumosPedido,
+  descontarDelLibro,
+  idsDeDependencias,
+  liberarConsumosLinea,
   registrarConsumosPedido,
   reponerConsumosPedido,
 } from "../services/stockService.js";
-import { reconstruirItemsPedido } from "../services/pedidoItemsPolicy.js";
+import {
+  agregarEntradas,
+  componerLineasEditadas,
+  distribuirRegistrado,
+  entradasDeConsumo,
+  estadoDeLinea,
+  normalizarItemsEdicion,
+  planificarEdicion,
+  recortarConsumo,
+} from "../services/pedidoItemsPolicy.js";
 
 const parseLocalDate = (fecha) => {
   const [year, month, day] = fecha.split("-").map(Number);
@@ -89,6 +102,70 @@ const normalizarSolicitudProductos = (productos) => {
   }
 
   return { valid: true, cantidades };
+};
+
+/** Error de negocio de una edición: se responde tal cual y la transacción revierte. */
+class EdicionError extends Error {
+  constructor(status, payload) {
+    super(payload?.message ?? "No se pudo modificar el pedido");
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
+/**
+ * Calcula qué unidades base libera cada línea reducida o retirada.
+ *
+ * Las líneas nuevas traen su propio desglose en `consumo`. Las antiguas usan
+ * las dependencias actuales limitadas por lo que quede en el libro del pedido:
+ * nunca devuelven más de lo que se descontó.
+ */
+const calcularLiberaciones = ({ liberadas, dependencias, libroRestante }) => {
+  const resultado = [];
+
+  for (const liberacion of liberadas) {
+    const linea = liberacion.linea;
+    let entradas;
+    let consumoRestante = null;
+
+    if (Array.isArray(linea.consumo)) {
+      const recorte = recortarConsumo(linea.consumo, liberacion.cantidad);
+      entradas = recorte.liberado;
+      consumoRestante = recorte.restante;
+    } else {
+      const bases =
+        dependencias.get(Number(linea.productoId)) ?? [Number(linea.productoId)];
+      const mapa = new Map();
+
+      for (const base of bases) {
+        const id = Number(base);
+        const restante = libroRestante.get(id) ?? 0;
+        const quitado = Math.min(liberacion.cantidad, restante);
+        if (quitado > 0) mapa.set(id, quitado);
+      }
+
+      entradas = [...mapa].map(([productoId, cantidad]) => ({
+        productoId,
+        cantidad,
+      }));
+    }
+
+    // El libro local se consume en el orden de las líneas para que dos líneas
+    // antiguas del mismo producto no liberen dos veces las mismas unidades.
+    for (const entrada of entradas) {
+      libroRestante.set(
+        entrada.productoId,
+        Math.max(
+          0,
+          (libroRestante.get(entrada.productoId) ?? 0) - entrada.cantidad,
+        ),
+      );
+    }
+
+    resultado.push({ ...liberacion, entradas, consumoRestante });
+  }
+
+  return resultado;
 };
 
 const crearOactualizarPedido = async (req, res) => {
@@ -167,6 +244,7 @@ const crearOactualizarPedido = async (req, res) => {
       const nuevosProductos = [...registradas].map(([productoId, cantidad]) => {
         const producto = productosBloqueados.get(productoId);
         return {
+          lineId: randomUUID(),
           productoId,
           nombre: producto.nombre,
           precio: producto.precio,
@@ -175,6 +253,14 @@ const crearOactualizarPedido = async (req, res) => {
           imagen: producto.imagen,
           done: false,
           delivered: false,
+          // Desglose de lo que esta línea descuenta del stock. Las líneas
+          // nuevas lo usan para devolver exactamente lo suyo al editarlas.
+          consumo: entradasDeConsumo({
+            productoId,
+            cantidad,
+            dependenciasPorProducto: dependencias,
+            productosBloqueados,
+          }),
         };
       });
 
@@ -182,10 +268,14 @@ const crearOactualizarPedido = async (req, res) => {
         const productosCombinados = [...(pedidoExistente.productos || [])];
 
         for (const nuevo of nuevosProductos) {
-          // Solo se suma al ítem que sigue pendiente. Si ya estaba preparado
-          // (`done`), la nueva unidad se guarda como ítem independiente.
+          // Solo se suma al ítem que sigue pendiente y al mismo precio. Si ya
+          // estaba preparado (`done`) o cambió el precio, la nueva unidad se
+          // guarda como ítem independiente.
           const pendiente = productosCombinados.find(
-            (p) => p.productoId === nuevo.productoId && p.done !== true,
+            (p) =>
+              p.productoId === nuevo.productoId &&
+              p.done !== true &&
+              Number(p.precio) === Number(nuevo.precio),
           );
 
           if (pendiente) {
@@ -194,6 +284,14 @@ const crearOactualizarPedido = async (req, res) => {
               ...pendiente,
               cantidad: pendiente.cantidad + nuevo.cantidad,
               subtotal: pendiente.subtotal + nuevo.subtotal,
+              ...(Array.isArray(pendiente.consumo)
+                ? {
+                    consumo: agregarEntradas(
+                      pendiente.consumo,
+                      nuevo.consumo,
+                    ),
+                  }
+                : {}),
             };
           } else {
             productosCombinados.push(nuevo);
@@ -293,7 +391,7 @@ const crearOactualizarPedido = async (req, res) => {
       message: creado
         ? "Pedido creado exitosamente"
         : "Productos añadidos correctamente",
-      data: pedido,
+      data: serializarPedido(pedido),
       ajustes,
     });
   } catch (error) {
@@ -318,7 +416,7 @@ const obtenerPedidoPorMesa = async (req, res) => {
     }
 
     return res.status(200).json({
-      data: { ...pedido, mesa: pedido.mesa.nombre },
+      data: { ...serializarPedido(pedido), mesa: pedido.mesa.nombre },
     });
   } catch (error) {
     handlePrismaError(error, res, "Error al obtener el pedido de esta mesa");
@@ -352,7 +450,7 @@ const obtenerPedidoPorQR = async (req, res) => {
     }
 
     return res.status(200).json({
-      data: { ...pedido, mesa: pedido.mesa.nombre },
+      data: { ...serializarPedido(pedido), mesa: pedido.mesa.nombre },
     });
   } catch (error) {
     handlePrismaError(error, res, "Error al obtener el pedido por código QR");
@@ -375,7 +473,7 @@ const obtenerPedidoId = async (req, res) => {
     }
 
     return res.status(200).json({
-      data: { ...pedido, mesa: pedido.mesa.nombre },
+      data: { ...serializarPedido(pedido), mesa: pedido.mesa.nombre },
     });
   } catch (error) {
     handlePrismaError(error, res, "Error al obtener el pedido");
@@ -447,7 +545,7 @@ const listarPedidos = async (estado, req, res, mensajeError) => {
     }
 
     const pedidosLimpios = pedidos.map((p) => ({
-      ...p,
+      ...serializarPedido(p),
       mesa: p.mesa.nombre,
     }));
 
@@ -512,7 +610,10 @@ const actualizarEstado = async (req, res) => {
 
     return res.status(200).json({
       message: "Estado del pedido actualizado correctamente",
-      data: { ...pedidoActualizado, mesa: pedidoActualizado.mesa.nombre },
+      data: {
+        ...serializarPedido(pedidoActualizado),
+        mesa: pedidoActualizado.mesa.nombre,
+      },
     });
   } catch (error) {
     handlePrismaError(error, res, "Error al actualizar el estado del pedido");
@@ -547,15 +648,28 @@ const modificarPedido = async (req, res) => {
       });
     }
 
-    const hayProductos =
-      Array.isArray(productos) && productos.length > 0;
+    const hayProductos = Array.isArray(productos) && productos.length > 0;
+    let productosNormalizados = null;
 
-    const solicitud = hayProductos
-      ? normalizarSolicitudProductos(productos)
-      : null;
+    if (hayProductos) {
+      // Un cliente con la versión anterior manda la lista completa sin
+      // identificadores. Se rechaza en lugar de duplicar o borrar líneas.
+      if (
+        Array.isArray(pedido.productos) &&
+        pedido.productos.length > 0 &&
+        productos.every((item) => !item?.lineId)
+      ) {
+        return res.status(409).json({
+          message:
+            "Actualiza la aplicación para editar este pedido: la edición debe identificar cada línea.",
+        });
+      }
 
-    if (hayProductos && !solicitud.valid) {
-      return res.status(400).json({ message: "Cantidad o producto inválido" });
+      const normalizado = normalizarItemsEdicion(productos);
+      if (!normalizado.valid) {
+        return res.status(400).json({ message: normalizado.message });
+      }
+      productosNormalizados = normalizado.items;
     }
 
     const operationId = req.get("Idempotency-Key");
@@ -567,58 +681,199 @@ const modificarPedido = async (req, res) => {
         where: { id: Number(id) },
       });
 
+      if (!pedidoActual) {
+        throw new EdicionError(404, {
+          message: "No existe ningún pedido asociado a ese id",
+        });
+      }
+
       const data = {};
       if (mesaId) data.mesaId = Number(mesaId);
       if (estado) data.estado = estado;
 
       let ajustes = [];
       let agotados = [];
+      let devoluciones = [];
+      let consumidosDefinitivos = [];
       let cambioStock = false;
 
-      if (solicitud) {
-        // Se devuelve al stock lo que el pedido tenía descontado y se vuelve a
-        // consumir con el catálogo actual (RF-32 a RF-37).
-        const dependencias = await cargarDependencias(tx, [
-          ...solicitud.cantidades.keys(),
-        ]);
+      if (hayProductos) {
+        const lineasActuales = Array.isArray(pedidoActual.productos)
+          ? pedidoActual.productos
+          : [];
 
-        const conciliado = await reconciliarConsumosPedido(tx, {
-          pedidoId: Number(id),
-          productosPedido: pedidoActual?.productos ?? [],
-          cantidades: solicitud.cantidades,
-          dependenciasPorProducto: dependencias,
+        // La edición son instrucciones sobre líneas concretas. Una línea que
+        // no venga referenciada no se toca: nunca se borra por omisión.
+        const plan = planificarEdicion({
+          lineasActuales,
+          instrucciones: productosNormalizados,
+          pedidoId: pedidoActual.id,
         });
 
-        ajustes = conciliado.ajustes;
-        agotados = conciliado.agotados;
-        cambioStock = conciliado.cambioStock;
+        if (!plan.valid) {
+          throw new EdicionError(plan.status ?? 400, {
+            message: plan.message,
+            ...(plan.lineasSinDecision
+              ? { lineasSinDecision: plan.lineasSinDecision }
+              : {}),
+            ...(plan.lineasDesconocidas
+              ? { lineasDesconocidas: plan.lineasDesconocidas }
+              : {}),
+          });
+        }
 
-        const cantidadesFinales = new Map(
-          conciliado.items.map(({ productoId, registrado }) => [
+        const idsPositivos = plan.solicitudesPositivas.map(
+          (solicitud) => solicitud.productoId,
+        );
+        const idsLiberados = plan.liberadas.map((liberada) =>
+          Number(liberada.linea.productoId),
+        );
+
+        const dependencias = await cargarDependencias(tx, [
+          ...idsPositivos,
+          ...idsLiberados,
+        ]);
+
+        const libroPrevio = await tx.pedidoConsumo.findMany({
+          where: { pedidoId: Number(id) },
+          select: { productoId: true, cantidad: true },
+        });
+        const libroRestante = new Map(
+          libroPrevio.map(({ productoId, cantidad }) => [
+            Number(productoId),
+            Number(cantidad),
+          ]),
+        );
+
+        // Un único bloqueo, en orden ascendente, de todo lo que se va a tocar:
+        // lo que se añade, sus bases y lo que el pedido tenía descontado.
+        const productosBloqueados = await bloquearProductos(tx, [
+          ...idsPositivos,
+          ...idsDeDependencias(dependencias),
+          ...libroPrevio.map(({ productoId }) => productoId),
+        ]);
+
+        let consumo = {
+          items: [],
+          ajustes: [],
+          consumos: new Map(),
+          agotados: [],
+          productos: new Map(),
+          cambioStock: false,
+        };
+
+        if (plan.solicitudesPositivas.length > 0) {
+          const cantidades = new Map();
+          for (const solicitud of plan.solicitudesPositivas) {
+            cantidades.set(
+              solicitud.productoId,
+              (cantidades.get(solicitud.productoId) ?? 0) + solicitud.cantidad,
+            );
+          }
+
+          // Solo se consume lo nuevo. Las unidades ya reservadas no se tocan.
+          consumo = await consumirPedido(tx, {
+            cantidades,
+            dependenciasPorProducto: dependencias,
+            productosBloqueados,
+          });
+
+          await registrarConsumosPedido(tx, Number(id), consumo.consumos);
+        }
+
+        const registradas = new Map(
+          consumo.items.map(({ productoId, registrado }) => [
             productoId,
             registrado,
           ]),
         );
 
-        const productosBD = await tx.producto.findMany({
-          where: { id: { in: [...solicitud.cantidades.keys()] } },
-          select: { id: true, nombre: true, precio: true, imagen: true },
+        const { asignaciones, ajustes: ajustesReparto } = distribuirRegistrado({
+          solicitudes: plan.solicitudesPositivas,
+          registradas,
         });
-        const productosPorId = new Map(
-          productosBD.map((producto) => [producto.id, producto]),
+
+        ajustes = ajustesReparto.map((ajuste) => ({
+          ...ajuste,
+          nombre: productosBloqueados.get(ajuste.productoId)?.nombre ?? null,
+        }));
+
+        const entradasPorSolicitud = asignaciones.map((asignacion) =>
+          entradasDeConsumo({
+            productoId: asignacion.productoId,
+            cantidad: asignacion.registrado,
+            dependenciasPorProducto: dependencias,
+            productosBloqueados,
+          }),
         );
 
-        // Se conserva cada ítem con su estado: una unidad ya preparada y otra
-        // pendiente del mismo producto siguen siendo dos ítems (1 hecho y 1
-        // por hacer). El stock se concilia con la suma de ambos.
-        const productosPedido = reconstruirItemsPedido({
-          items: productos,
-          registradas: cantidadesFinales,
-          productosPorId,
+        const liberaciones = calcularLiberaciones({
+          liberadas: plan.liberadas,
+          dependencias,
+          libroRestante,
         });
 
-        data.productos = productosPedido;
-        data.total = productosPedido.reduce((sum, p) => sum + p.subtotal, 0);
+        const entradasParaLibro = [];
+
+        for (const liberacion of liberaciones) {
+          const devuelto = liberacion.devolverStock
+            ? liberacion.entradas.reduce(
+                (suma, entrada) => suma + entrada.cantidad,
+                0,
+              )
+            : 0;
+
+          const resumen = {
+            lineId: liberacion.linea.lineId,
+            productoId: liberacion.linea.productoId,
+            nombre: liberacion.linea.nombre ?? null,
+            cantidad: liberacion.cantidad,
+            estado: estadoDeLinea(liberacion.linea),
+            devuelto,
+          };
+
+          if (liberacion.devolverStock) {
+            await liberarConsumosLinea(tx, {
+              entradas: liberacion.entradas,
+              devolver: true,
+            });
+            devoluciones.push(resumen);
+            cambioStock = cambioStock || devuelto > 0;
+          } else {
+            consumidosDefinitivos.push(resumen);
+          }
+
+          entradasParaLibro.push(liberacion.entradas);
+        }
+
+        // Lo liberado sale del libro en ambos casos: si no se devuelve, esas
+        // unidades ya no se repondrán al eliminar el pedido.
+        await descontarDelLibro(tx, Number(id), entradasParaLibro.flat());
+
+        const lineasFinales = componerLineasEditadas({
+          lineas: plan.lineas,
+          liberadas: liberaciones,
+          asignaciones,
+          entradasPorSolicitud,
+          productosPorId: productosBloqueados,
+          crearLineId: () => randomUUID(),
+        });
+
+        if (lineasFinales.length === 0) {
+          throw new EdicionError(400, {
+            message:
+              "La edición dejaría el pedido sin líneas; para eso existe eliminar el pedido",
+          });
+        }
+
+        data.productos = lineasFinales;
+        data.total = lineasFinales.reduce(
+          (suma, linea) => suma + Number(linea.subtotal ?? 0),
+          0,
+        );
+
+        agotados = consumo.agotados ?? [];
+        cambioStock = cambioStock || consumo.cambioStock === true;
       }
 
       const pedidoModificado = await tx.pedido.update({
@@ -626,10 +881,24 @@ const modificarPedido = async (req, res) => {
         data,
       });
 
-      return { pedidoModificado, ajustes, agotados, cambioStock };
+      return {
+        pedidoModificado,
+        ajustes,
+        agotados,
+        devoluciones,
+        consumidosDefinitivos,
+        cambioStock,
+      };
     });
 
-    const { pedidoModificado, ajustes, agotados, cambioStock } = resultado;
+    const {
+      pedidoModificado,
+      ajustes,
+      agotados,
+      devoluciones,
+      consumidosDefinitivos,
+      cambioStock,
+    } = resultado;
 
     if (cambioStock) {
       emitCatalogChanged(operationId);
@@ -646,13 +915,46 @@ const modificarPedido = async (req, res) => {
 
     return res.status(200).json({
       message: "Pedido modificado correctamente",
-      data: pedidoModificado,
+      data: serializarPedido(pedidoModificado),
       ajustes,
+      devoluciones,
+      consumidosDefinitivos,
     });
   } catch (error) {
+    if (error instanceof EdicionError) {
+      return res.status(error.status).json(error.payload);
+    }
     handlePrismaError(error, res, "Error al modificar el pedido");
   }
 };
+
+/**
+ * Modifica una línea por índice dentro de una transacción con bloqueo del
+ * pedido. Evita que un toggle pisado con una edición concurrente borre líneas.
+ */
+const actualizarItemPorIndice = async ({ pedidoId, idx, mutar }) =>
+  prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "Pedido" WHERE "id" = ${pedidoId} FOR UPDATE`;
+
+    const pedido = await tx.pedido.findUnique({ where: { id: pedidoId } });
+    if (!pedido) {
+      throw new EdicionError(404, { message: "Pedido no encontrado" });
+    }
+
+    const productos = Array.isArray(pedido.productos) ? pedido.productos : [];
+    if (idx < 0 || idx >= productos.length) {
+      throw new EdicionError(400, { message: "Índice de ítem inválido" });
+    }
+
+    const copia = productos.map((linea, indice) =>
+      indice === idx ? mutar({ ...linea }) : linea,
+    );
+
+    return tx.pedido.update({
+      where: { id: pedidoId },
+      data: { productos: copia },
+    });
+  });
 
 const toggleItemDone = async (req, res) => {
   try {
@@ -664,29 +966,26 @@ const toggleItemDone = async (req, res) => {
       return res.status(400).json({ message: "Id o índice inválido" });
     }
 
-    const pedido = await prisma.pedido.findUnique({ where: { id: pedidoId } });
-    if (!pedido)
-      return res.status(404).json({ message: "Pedido no encontrado" });
-
-    const productos = Array.isArray(pedido.productos) ? pedido.productos : [];
-    if (idx < 0 || idx >= productos.length) {
-      return res.status(400).json({ message: "Índice de ítem inválido" });
-    }
-
-    productos[idx].done = !Boolean(productos[idx].done);
-
-    const updated = await prisma.pedido.update({
-      where: { id: pedidoId },
-      data: { productos },
+    const updated = await actualizarItemPorIndice({
+      pedidoId,
+      idx,
+      mutar: (linea) => ({ ...linea, done: !Boolean(linea.done) }),
     });
+
     emitOrderChanged({
       id: updated.id,
       mesaId: updated.mesaId,
       operationId: req.get("Idempotency-Key"),
     });
 
-    return res.status(200).json({ message: "Ítem actualizado", data: updated });
+    return res.status(200).json({
+      message: "Ítem actualizado",
+      data: serializarPedido(updated),
+    });
   } catch (error) {
+    if (error instanceof EdicionError) {
+      return res.status(error.status).json(error.payload);
+    }
     handlePrismaError(error, res, "Error al actualizar ítem (done)");
   }
 };
@@ -701,33 +1000,34 @@ const toggleItemDelivered = async (req, res) => {
       return res.status(400).json({ message: "Id o índice inválido" });
     }
 
-    const pedido = await prisma.pedido.findUnique({ where: { id: pedidoId } });
-    if (!pedido)
-      return res.status(404).json({ message: "Pedido no encontrado" });
-
-    const productos = Array.isArray(pedido.productos) ? pedido.productos : [];
-    if (idx < 0 || idx >= productos.length) {
-      return res.status(400).json({ message: "Índice de ítem inválido" });
-    }
-
-    // Toggle delivered
-    productos[idx].delivered = !Boolean(productos[idx].delivered);
-
-    // If now delivered, ensure done is true
-    if (productos[idx].delivered) productos[idx].done = true;
-
-    const updated = await prisma.pedido.update({
-      where: { id: pedidoId },
-      data: { productos },
+    const updated = await actualizarItemPorIndice({
+      pedidoId,
+      idx,
+      mutar: (linea) => {
+        const delivered = !Boolean(linea.delivered);
+        return {
+          ...linea,
+          delivered,
+          // Entregado implica preparado.
+          done: delivered ? true : linea.done,
+        };
+      },
     });
+
     emitOrderChanged({
       id: updated.id,
       mesaId: updated.mesaId,
       operationId: req.get("Idempotency-Key"),
     });
 
-    return res.status(200).json({ message: "Ítem actualizado", data: updated });
+    return res.status(200).json({
+      message: "Ítem actualizado",
+      data: serializarPedido(updated),
+    });
   } catch (error) {
+    if (error instanceof EdicionError) {
+      return res.status(error.status).json(error.payload);
+    }
     handlePrismaError(error, res, "Error al actualizar ítem (delivered)");
   }
 };

@@ -201,6 +201,7 @@ test("editar el pedido a la baja devuelve la diferencia al stock", async (t) => 
   ]);
   creados.pedidos.push(body.data.id);
   assert.equal(await stockDe(producto.id), 2);
+  const lineId = body.data.productos[0].lineId;
 
   const edicion = await fetch(
     `${servidor.baseUrl}/api/pedidos/${body.data.id}`,
@@ -208,7 +209,14 @@ test("editar el pedido a la baja devuelve la diferencia al stock", async (t) => 
       method: "PATCH",
       headers: conAdmin(),
       body: JSON.stringify({
-        productos: [{ productoId: producto.id, cantidad: 1 }],
+        productos: [
+          {
+            lineId,
+            productoId: producto.id,
+            cantidad: 1,
+            devolverStock: true,
+          },
+        ],
       }),
     },
   );
@@ -227,6 +235,7 @@ test("un aumento por encima de lo disponible se recorta al editar", async (t) =>
   ]);
   creados.pedidos.push(body.data.id);
   assert.equal(await stockDe(producto.id), 3);
+  const lineId = body.data.productos[0].lineId;
 
   const edicion = await fetch(
     `${servidor.baseUrl}/api/pedidos/${body.data.id}`,
@@ -234,7 +243,7 @@ test("un aumento por encima de lo disponible se recorta al editar", async (t) =>
       method: "PATCH",
       headers: conAdmin(),
       body: JSON.stringify({
-        productos: [{ productoId: producto.id, cantidad: 10 }],
+        productos: [{ lineId, productoId: producto.id, cantidad: 10 }],
       }),
     },
   );

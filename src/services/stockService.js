@@ -128,12 +128,18 @@ export const idsDeDependencias = (dependenciasPorProducto) => [
  */
 export const consumirPedido = async (
   tx,
-  { cantidades, dependenciasPorProducto = new Map() },
+  {
+    cantidades,
+    dependenciasPorProducto = new Map(),
+    productosBloqueados = null,
+  },
 ) => {
-  const productos = await bloquearProductos(tx, [
-    ...cantidades.keys(),
-    ...idsDeDependencias(dependenciasPorProducto),
-  ]);
+  const productos =
+    productosBloqueados ??
+    (await bloquearProductos(tx, [
+      ...cantidades.keys(),
+      ...idsDeDependencias(dependenciasPorProducto),
+    ]));
 
   const plan = calcularConsumo({
     productos,
@@ -216,49 +222,61 @@ export const aplicarReposicion = async (tx, reposiciones) => {
 };
 
 /**
- * Reajusta el consumo de un pedido ya existente al editar sus cantidades
- * (RF-32 a RF-37).
- *
- * Se devuelve al stock exactamente lo que el pedido tenía descontado y se
- * vuelve a consumir con el catálogo actual. El desglose guardado en
- * PedidoConsumo es lo que permite devolver lo correcto aunque las
- * dependencias hayan cambiado desde que se creó el pedido.
+ * Libera las entradas de consumo de una línea. Devuelve al stock solo si el
+ * personal lo pidió; en ambos casos la línea deja de estar asociada a esas
+ * unidades, que se descuentan del libro con `descontarDelLibro`.
  */
-export const reconciliarConsumosPedido = async (
-  tx,
-  { pedidoId, productosPedido, cantidades, dependenciasPorProducto = new Map() },
-) => {
-  const consumosPrevios = await tx.pedidoConsumo.findMany({
-    where: { pedidoId },
-    select: { productoId: true, cantidad: true },
-  });
+export const liberarConsumosLinea = async (tx, { entradas, devolver }) => {
+  const cantidades = [...(entradas ?? [])]
+    .map(({ productoId, cantidad }) => ({
+      productoId: Number(productoId),
+      cantidad: Number(cantidad),
+    }))
+    .filter(
+      ({ productoId, cantidad }) =>
+        Number.isInteger(productoId) && Number.isFinite(cantidad) && cantidad > 0,
+    )
+    .sort((a, b) => a.productoId - b.productoId);
 
-  // Un único bloqueo, en orden ascendente, de todo lo que se va a tocar:
-  // productos pedidos, sus bases, lo que consumía el pedido y lo que figuraba
-  // en él. A partir de aquí, cualquier otra transacción espera.
-  await bloquearProductos(tx, [
-    ...cantidades.keys(),
-    ...idsDeDependencias(dependenciasPorProducto),
-    ...consumosPrevios.map(({ productoId }) => productoId),
-    ...(productosPedido ?? []).map((item) => item?.productoId),
-  ]);
+  if (devolver && cantidades.length > 0) {
+    await aplicarReposicion(tx, cantidades);
+  }
 
-  await reponerConsumosPedido(tx, pedidoId, consumosPrevios);
-  await tx.pedidoConsumo.deleteMany({ where: { pedidoId } });
+  return cantidades;
+};
 
-  // Las filas acaban de cambiar: hay que releerlas ya bloqueadas para no
-  // planificar sobre existencias desactualizadas.
-  const consumido = await consumirPedido(tx, {
-    cantidades,
-    dependenciasPorProducto,
-  });
+/**
+ * Quita del libro del pedido las unidades que dejan de estar asociadas a una
+ * línea. Se usa tanto si se devuelven al stock como si se dan por consumidas
+ * definitivamente: en el segundo caso el stock no sube, pero esas unidades ya
+ * no se devolverán al eliminar el pedido (RF-15, RF-23).
+ */
+export const descontarDelLibro = async (tx, pedidoId, entradas) => {
+  const ordenadas = [...(entradas ?? [])].sort(
+    (a, b) => Number(a.productoId) - Number(b.productoId),
+  );
 
-  await registrarConsumosPedido(tx, pedidoId, consumido.consumos);
+  for (const { productoId, cantidad } of ordenadas) {
+    const id = Number(productoId);
+    const unidades = Number(cantidad);
+    if (!Number.isInteger(id) || !Number.isFinite(unidades) || unidades <= 0) {
+      continue;
+    }
 
-  return {
-    ...consumido,
-    cambioStock: consumido.cambioStock || consumosPrevios.length > 0,
-  };
+    const clave = { pedidoId_productoId: { pedidoId, productoId: id } };
+    const fila = await tx.pedidoConsumo.findUnique({ where: clave });
+    if (!fila) continue;
+
+    // La tabla exige cantidad > 0: si se agota la fila, se elimina.
+    if (fila.cantidad <= unidades) {
+      await tx.pedidoConsumo.delete({ where: clave });
+    } else {
+      await tx.pedidoConsumo.update({
+        where: clave,
+        data: { cantidad: { decrement: unidades } },
+      });
+    }
+  }
 };
 
 /** Devuelve al stock todo lo que descontó un pedido (RF-21). */
